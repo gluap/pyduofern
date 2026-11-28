@@ -168,6 +168,34 @@ It looks like a lot of functionality requires a weather station, but you can jus
 easily automate the stuff using your home automation and having it send the up and down
 commands instead of buying a weather station.
 
+Publishing
+==========
+
+Pushes to ``master`` are analyzed by Release Please. Conventional commits such as
+``fix: correct device parsing`` and ``feat: add group support`` open or update a release
+pull request that updates the package version and ``CHANGELOG.md``. Merge that pull
+request to create a GitHub release; the workflow builds its source and wheel distributions
+and publishes them to PyPI. Breaking changes can be marked with ``!``, for example
+``feat!: change the command API``.
+
+Enable GitHub Actions to create pull requests in the repository's Actions settings.
+Because the release pull request is created with ``GITHUB_TOKEN``, its CI checks may need
+to be approved or run manually before merging; configure branch protection to require the
+appropriate checks and review the generated version and changelog.
+
+Before the first publish, register a PyPI trusted publisher for this GitHub repository
+with the following values:
+
+- Owner: ``gluap``
+- Repository: ``pyduofern``
+- Workflow: ``publish.yml``
+- Environment: ``pypi``
+
+Also create a GitHub Actions environment named ``pypi``. Release Please updates
+``pyduofern.__version__`` in the release pull request. PyPI does not allow an already
+published version to be uploaded again; if a publishing job fails, fix the cause and
+rerun that job rather than creating another release for the same version.
+
 Changelog
 =========
 **0.37**

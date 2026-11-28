@@ -1,0 +1,11 @@
+{
+  "bootstrap-sha": "57f01cc7dc11dbfdc12ce5f4d75a24d25c21582b",
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "extra-files": [
+        "pyduofern/__init__.py"
+      ]
+    }
+  }
+}
