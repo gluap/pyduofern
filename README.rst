@@ -170,6 +170,10 @@ commands instead of buying a weather station.
 
 Changelog
 =========
+**0.37**
+
+- switch to pyproject.toml
+
 **0.36**
 
 - add periodic requests for status updates.
