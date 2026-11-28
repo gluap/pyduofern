@@ -67,6 +67,8 @@ duoRemotePair = "0D0006010000000000000000000000000000yyyyyy01"
 
 MIN_MESSAGE_INTERVAL_MILLIS = 50
 RESEND_SECONDS = (2,4)
+ASYNC_HANDSHAKE_TIMEOUT = 1
+ASYNC_HANDSHAKE_ATTEMPTS = 4
 
 def refresh_serial_connection(function):
     def new_funtion(*args, **kwargs):
@@ -196,6 +198,9 @@ class DuofernStick(object):
         if message[0:4] == '0602':
             logger.info("got pairing reply")
             self.pairing = False
+            cancel_timer = getattr(self, '_cancel_async_timer', None)
+            if cancel_timer is not None:
+                cancel_timer('_pair_timeout_handle')
             self.duofern_parser.parse(message)
             self.sync_devices()
             return
@@ -209,6 +214,9 @@ class DuofernStick(object):
         elif message[0:4] == '0603':
             logger.info("got unpairing reply")
             self.unpairing = False
+            cancel_timer = getattr(self, '_cancel_async_timer', None)
+            if cancel_timer is not None:
+                cancel_timer('_unpair_timeout_handle')
             self.duofern_parser.parse(message)
             self.sync_devices()
             return
@@ -255,8 +263,9 @@ class DuofernStick(object):
         self.config['devices'] = [device for device in self.config['devices'] if device['id'].lower() != id.lower()]
         self.config['devices'].append({'id': id, 'name': name})
         self._dump_config()
-        self._initialize()
-        self.initialized=1
+        for device_id, device in self.duofern_parser.modules['by_code'].items():
+            if device_id.lower() == id.lower():
+                device['name'] = name
 
 
     def stop_pair(self):
@@ -278,7 +287,7 @@ class DuofernStick(object):
 
     def unpair(self, timeout=10):
         self.send(duoStartUnpair)
-        threading.Timer(10, self.stop_unpair).start()
+        threading.Timer(timeout, self.stop_unpair).start()
         self.unpairing = True
 
     def remote(self, code, timeout=10):
@@ -299,14 +308,17 @@ def one_time_callback(protocol, _message, name, future):
 
 
 async def send_and_await_reply(protocol, message, message_identifier):
-    future = asyncio.Future()
-    protocol.callback = lambda message: one_time_callback(protocol, message, message_identifier, future)
-    protocol.send(message)
+    future = protocol.loop.create_future()
+    callback = lambda reply: one_time_callback(protocol, reply, message_identifier, future)
+    protocol.callback = callback
+    protocol.send(message, track=False)
     try:
-        result = await future
+        result = await asyncio.wait_for(future, protocol.handshake_reply_timeout)
         logger.info("got reply {}".format(result))
-    except asyncio.CancelledError:
-        logger.info("future was cancelled waiting for reply")
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        if protocol.callback is callback:
+            protocol.callback = None
+        raise
 
 
 class DuofernStickAsync(DuofernStick, asyncio.Protocol):
@@ -314,22 +326,28 @@ class DuofernStickAsync(DuofernStick, asyncio.Protocol):
         super().__init__(*args, **kwargs)
         self.duofern_parser.asyncio = True
         self.initialization_step = 0
+        if loop is None:
+            loop = asyncio.get_event_loop()
         self.loop = loop
         self.write_queue = asyncio.Queue()
         self._ready = asyncio.Event()
         self.transport = None
         self._setup_task = None
+        self._initialization_task = None
+        self._maintenance_task = None
+        self._pair_timeout_handle = None
+        self._unpair_timeout_handle = None
+        self.unacknowledged: Dict[str, WaitingMessage] = {}
+        self.handshake_reply_timeout = ASYNC_HANDSHAKE_TIMEOUT
+        self.handshake_attempts = ASYNC_HANDSHAKE_ATTEMPTS
         self.buffer = bytearray(b'')
 
         self.last_packet = 0.0
         self.callback = None
-
-        if loop == None:
-            loop = asyncio.get_event_loop()
-
-        self.send_loop = asyncio.ensure_future(self._send_messages(), loop=loop)
-
-        self.available = asyncio.Future()
+        self._last_send = None
+        self.send_loop = loop.create_task(self._send_messages())
+        self.available = loop.create_future()
+        self.available.add_done_callback(self._consume_future_exception)
 
         # DuofernStick.__init__(self, device, system_code, config_file_json, duofern_parser)
 
@@ -343,7 +361,7 @@ class DuofernStickAsync(DuofernStick, asyncio.Protocol):
                 recorder.flush()
         self.duofern_parser.set(*args, **kwargs)
 
-    async def add_serial_and_send(self, msg):
+    def add_serial_and_send(self, msg):
         message = msg.replace("zzzzzz", "6f" + self.system_code)
         logger.info("sending {}".format(message))
         self.send(message)
@@ -354,23 +372,29 @@ class DuofernStickAsync(DuofernStick, asyncio.Protocol):
         logger.info('port opened {}')
         self.buffer = bytearray(b'')
         self.last_packet = time.time()
-        self._setup_task = self.send_loop.get_loop().create_task(self._initialize_transport(transport))
+        self._setup_task = self.loop.create_task(self._initialize_transport(transport))
 
     async def _initialize_transport(self, transport):
         try:
             await transport.set_modem_pins(rts=False)
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed to configure serial RTS")
             self.send_loop.cancel()
+            self._set_available_exception(exc)
             transport.close()
         else:
             self._ready.set()
+            self._start_handshake()
 
     def connection_lost(self, exc):
         self._ready.clear()
-        if self._setup_task is not None:
-            self._setup_task.cancel()
-        self.send_loop.cancel()
+        for task in (self._setup_task, self._initialization_task, self._maintenance_task, self.send_loop):
+            if task is not None and not task.done():
+                task.cancel()
+        self._cancel_async_timer('_pair_timeout_handle')
+        self._cancel_async_timer('_unpair_timeout_handle')
+        if not self.available.done():
+            self.available.cancel()
 
     def data_received(self, data):
         if self.last_packet + 0.05 < time.time() and not hasattr(self.transport, 'unittesting'):
@@ -383,7 +407,7 @@ class DuofernStickAsync(DuofernStick, asyncio.Protocol):
                     recorder.write("received {}\n".format(hex(self.buffer[0:22])))
                     recorder.flush()
             if not hex(self.buffer[0:22]) == duoACK:
-                self.send(duoACK)
+                self.send(duoACK, track=False)
             if hasattr(self, 'callback') and self.callback is not None:
                 self.callback(hex(self.buffer[0:22]))
             elif self.initialized:
@@ -403,63 +427,165 @@ class DuofernStickAsync(DuofernStick, asyncio.Protocol):
 
     def send(self, data, **kwargs):
         """ Feed a message to the sender coroutine. """
-        tosend = bytearray.fromhex(data)
+        track = kwargs.pop('track', True)
+        message = "".join(data.split()).lower()
+        tosend = bytearray.fromhex(message)
+        track = track and not message.lower().startswith('81')
         if self.recording:
             with open(self.record_filename, "a") as recorder:
-                recorder.write("sent {}\n".format(data))
+                recorder.write("sent {}\n".format(message))
                 recorder.flush()
-        self.write_queue.put_nowait(tosend)
+        self.write_queue.put_nowait((tosend, message, track))
 
     async def _send_messages(self):
         """ Send messages to the server as they become available. """
-        await self._ready.wait()
-        logger.debug("Starting async send loop!")
-        while True:
-            try:
-                logger.info("sending from stack")
-                await asyncio.sleep(MIN_MESSAGE_INTERVAL_MILLIS/1000.)
-                data = await self.write_queue.get()
+        try:
+            await self._ready.wait()
+            logger.debug("Starting async send loop!")
+            while True:
+                data, message, track = await self.write_queue.get()
+                if self._last_send is not None:
+                    delay = MIN_MESSAGE_INTERVAL_MILLIS / 1000. - (self.loop.time() - self._last_send)
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                key = message[-14:-2]
+                if track:
+                    self.unacknowledged[key] = WaitingMessage(
+                        message, datetime.datetime.now() + datetime.timedelta(seconds=random.uniform(*RESEND_SECONDS)))
                 self.transport.write(data)
-            except asyncio.CancelledError:
-                logger.info("Got CancelledError, stopping send loop")
-                break
-            except Exception as exc:
-                raise
+                self._last_send = self.loop.time()
+        except asyncio.CancelledError:
+            logger.info("Got CancelledError, stopping send loop")
+        except Exception:
+            logger.exception("Async sender failed")
+            self.connection_lost(None)
 
     def parse_regular(self, packet):
         logger.info(packet)
 
+    @staticmethod
+    def _consume_future_exception(future):
+        if not future.cancelled():
+            future.exception()
+
+    def _set_available_exception(self, exception):
+        if not self.available.done():
+            self.available.set_exception(exception)
+
+    def _start_handshake(self):
+        if self._initialization_task is None:
+            self._initialization_task = self.loop.create_task(self._run_handshake())
+            self._initialization_task.add_done_callback(self._consume_future_exception)
+
     async def handshake(self):
-        if not hasattr(self.transport, 'unittesting'):
-            await asyncio.sleep(2)
-            logger.info("now handshaking")
+        if self.initialized:
+            return True
+        self._start_handshake()
+        return await asyncio.shield(self._initialization_task)
+
+    async def _run_handshake(self):
+        try:
+            await asyncio.wait_for(self._ready.wait(), self.handshake_reply_timeout * self.handshake_attempts)
+            if not hasattr(self.transport, 'unittesting'):
+                await asyncio.sleep(2)
+                logger.info("now handshaking")
+            for attempt in range(self.handshake_attempts):
+                try:
+                    await self._handshake_sequence()
+                    break
+                except asyncio.TimeoutError:
+                    if attempt + 1 == self.handshake_attempts:
+                        raise DuofernTimeoutException("Initialization failed after {} attempts".format(
+                            self.handshake_attempts))
+                    logger.warning("Handshake timed out; retrying initialization")
+            self.initialized = True
+            if not self.available.done():
+                self.available.set_result(True)
+            if self._maintenance_task is None:
+                self._maintenance_task = self.loop.create_task(self._maintenance_loop())
+            return True
+        except asyncio.CancelledError:
+            if not self.available.done():
+                self.available.cancel()
+            raise
+        except Exception as exc:
+            self._set_available_exception(exc)
+            raise
+
+    async def _handshake_sequence(self):
         await send_and_await_reply(self, duoInit1, "init 1")
         await send_and_await_reply(self, duoInit2, "init 2")
         await send_and_await_reply(self, duoSetDongle.replace("zzzzzz", "6f" + self.system_code), "SetDongle")
-        self.send(duoACK)
+        self.send(duoACK, track=False)
         await send_and_await_reply(self, duoInit3, "init 3")
-        self.send(duoACK)
+        self.send(duoACK, track=False)
         if 'devices' in self.config and self.config['devices']:
             counter = 0
             for device in self.config['devices']:
-                # devices with id other than 6 characters
-                # were previously sub-devices of another device with 6 characters
-                # (i.e. devices representing a single channel)
-                # but are no longer relevant
                 if len(device['id']) != 6:
                     continue
                 hex_to_write = duoSetPairs.replace('nn', '{:02X}'.format(counter)).replace('yyyyyy', device['id'])
                 await send_and_await_reply(self, hex_to_write, "SetPairs")
-                self.send(duoACK)
+                self.send(duoACK, track=False)
                 counter += 1
                 self.duofern_parser.add_device(device['id'], device['name'])
 
         await send_and_await_reply(self, duoInitEnd, "duoInitEnd")
-        self.send(duoACK)
+        self.send(duoACK, track=False)
         await send_and_await_reply(self, duoStatusRequest, "duoInitEnd")
-        self.send(duoACK)
-        self.available.set_result(True)
-        self.initialized = True
+        self.send(duoACK, track=False)
+
+    async def _maintenance_loop(self):
+        next_status = self.loop.time() + self.updating_interval if self.updating_interval else None
+        while True:
+            await asyncio.sleep(0.1)
+            self._handle_resends()
+            if next_status is not None and self.loop.time() >= next_status:
+                self.status_request()
+                next_status = self.loop.time() + self.updating_interval
+
+    def _handle_resends(self):
+        now = datetime.datetime.now()
+        for key, waiting in list(self.unacknowledged.items()):
+            if waiting.retries == 0:
+                logger.info("%s was never acknowledged, gave up after 5 retries", waiting)
+                del self.unacknowledged[key]
+            elif waiting.next < now:
+                waiting.next = now + datetime.timedelta(seconds=random.uniform(*RESEND_SECONDS))
+                waiting.retries -= 1
+                self.send(waiting.message, track=False)
+
+    def _cancel_async_timer(self, attribute):
+        timer = getattr(self, attribute, None)
+        if timer is not None:
+            timer.cancel()
+            setattr(self, attribute, None)
+
+    def stop_pair(self):
+        self._cancel_async_timer('_pair_timeout_handle')
+        super().stop_pair()
+
+    def stop_unpair(self):
+        self._cancel_async_timer('_unpair_timeout_handle')
+        super().stop_unpair()
+
+    def pair(self, timeout=10):
+        self._cancel_async_timer('_pair_timeout_handle')
+        self.send(duoStartPair)
+        self.pairing = True
+        self._pair_timeout_handle = self.loop.call_later(timeout, self.stop_pair)
+
+    def unpair(self, timeout=10):
+        self._cancel_async_timer('_unpair_timeout_handle')
+        self.send(duoStartUnpair)
+        self.unpairing = True
+        self._unpair_timeout_handle = self.loop.call_later(timeout, self.stop_unpair)
+
+    def remote(self, code, timeout=10):
+        self._cancel_async_timer('_pair_timeout_handle')
+        self.send(duoRemotePair.replace('yyyyyy', code))
+        self.pairing = True
+        self._pair_timeout_handle = self.loop.call_later(timeout, self.stop_pair)
 
 
 @dataclass

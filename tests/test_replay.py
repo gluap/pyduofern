@@ -162,7 +162,10 @@ async def test_init_against_mocked_stick(event_loop, replayfile):
     # if proto.transport.next_is_sent():
     #    proto.transport.write(bytearray.fromhex(proto.transport.replay[-1][1].strip()))
     start_time = time.time()
+    action_tasks = []
+    action_task = None
     async def feedback_loop():
+        nonlocal action_task
         while proto.transport.replay:
             await asyncio.sleep(0)
             if time.time() - start_time > 3 and sys.gettrace() is None:
@@ -170,10 +173,13 @@ async def test_init_against_mocked_stick(event_loop, replayfile):
                                    "Be aware this is not raised in debug mode.")
 
             if proto.transport.next_is_action():
-                asyncio.ensure_future(proto.transport.actions())
+                if action_task is None or action_task.done():
+                    action_task = asyncio.ensure_future(proto.transport.actions())
+                    action_tasks.append(action_task)
                 print("bla")
 
     await feedback_loop()
     proto.transport.receiveloop.cancel()
-
-    proto.send_loop.cancel()
+    proto.connection_lost(None)
+    await asyncio.gather(proto.send_loop, proto._maintenance_task, proto.transport.receiveloop, *action_tasks,
+                         return_exceptions=True)

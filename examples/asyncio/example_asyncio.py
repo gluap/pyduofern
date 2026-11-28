@@ -35,15 +35,11 @@ loop = asyncio.get_event_loop()
 
 coro = serialx.create_serial_connection(loop, lambda: DuofernStickAsync(loop), '/dev/ttyUSB0', baudrate=115200)
 f, proto = loop.run_until_complete(coro)
-# proto.handshake()
-
-initialization = asyncio.ensure_future(proto.handshake())
-asyncio.wait(initialization)
 
 
 def cb(a):
     logging.info(a)
-    asyncio.ensure_future(proto.command("409882", "position", 10))
+    proto.command("409882", "position", 10)
 
 
 proto.available.add_done_callback(cb)
