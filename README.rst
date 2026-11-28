@@ -173,6 +173,7 @@ Changelog
 **0.37**
 
 - switch to pyproject.toml
+- switch asyncio backend to serialx as advised by homeassistant (pyserial-asycio has been stale for a long time)
 
 **0.36**
 

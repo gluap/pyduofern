@@ -59,6 +59,78 @@ class TransportMock:
         self.proto._ready.set()
 
 
+class AsyncTransportMock:
+    def __init__(self):
+        self.allow_setup = asyncio.Event()
+        self.setup_started = asyncio.Event()
+        self.error = None
+        self.pin_settings = None
+        self.writes = []
+        self.closed = False
+
+    async def set_modem_pins(self, **kwargs):
+        self.pin_settings = kwargs
+        self.setup_started.set()
+        await self.allow_setup.wait()
+        if self.error:
+            raise self.error
+
+    def write(self, data):
+        self.writes.append(data)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_connection_waits_for_rts_before_writing(event_loop):
+    proto = DuofernStickAsync(event_loop, system_code="ffff", config_file_json=tempfile.mktemp())
+    transport = AsyncTransportMock()
+    proto.send(duoACK)
+    proto.connection_made(transport)
+    await transport.setup_started.wait()
+    await asyncio.sleep(0.1)
+    assert transport.pin_settings == {"rts": False}
+    assert not proto._ready.is_set()
+    assert transport.writes == []
+
+    transport.allow_setup.set()
+    await asyncio.wait_for(proto._ready.wait(), 1)
+    await asyncio.sleep(0.1)
+    assert transport.writes == [bytearray.fromhex(duoACK)]
+    proto.connection_lost(None)
+    await asyncio.gather(proto.send_loop, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_connection_closes_if_rts_setup_fails(event_loop, caplog):
+    proto = DuofernStickAsync(event_loop, system_code="ffff", config_file_json=tempfile.mktemp())
+    transport = AsyncTransportMock()
+    transport.error = OSError("RTS setup failed")
+    transport.allow_setup.set()
+    proto.send(duoACK)
+    proto.connection_made(transport)
+    await transport.setup_started.wait()
+    await asyncio.sleep(0)
+    assert transport.closed
+    assert not proto._ready.is_set()
+    assert transport.writes == []
+    assert "RTS setup failed" in caplog.text
+    await asyncio.gather(proto.send_loop, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_connection_loss_cancels_pending_rts_setup(event_loop):
+    proto = DuofernStickAsync(event_loop, system_code="ffff", config_file_json=tempfile.mktemp())
+    transport = AsyncTransportMock()
+    proto.connection_made(transport)
+    await transport.setup_started.wait()
+    proto.connection_lost(None)
+    await asyncio.sleep(0)
+    assert not proto._ready.is_set()
+    assert proto.send_loop.done()
+
+
 @pytest.mark.parametrize(("recording"), [False, True])
 @pytest.mark.asyncio
 async def test_init_against_mocked_stick(event_loop,recording, configfile):

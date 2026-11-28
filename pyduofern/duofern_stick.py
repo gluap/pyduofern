@@ -318,6 +318,7 @@ class DuofernStickAsync(DuofernStick, asyncio.Protocol):
         self.write_queue = asyncio.Queue()
         self._ready = asyncio.Event()
         self.transport = None
+        self._setup_task = None
         self.buffer = bytearray(b'')
 
         self.last_packet = 0.0
@@ -351,10 +352,25 @@ class DuofernStickAsync(DuofernStick, asyncio.Protocol):
     def connection_made(self, transport):
         self.transport = transport
         logger.info('port opened {}')
-        transport.serial.rts = False
         self.buffer = bytearray(b'')
         self.last_packet = time.time()
-        self._ready.set()
+        self._setup_task = self.send_loop.get_loop().create_task(self._initialize_transport(transport))
+
+    async def _initialize_transport(self, transport):
+        try:
+            await transport.set_modem_pins(rts=False)
+        except Exception:
+            logger.exception("Failed to configure serial RTS")
+            self.send_loop.cancel()
+            transport.close()
+        else:
+            self._ready.set()
+
+    def connection_lost(self, exc):
+        self._ready.clear()
+        if self._setup_task is not None:
+            self._setup_task.cancel()
+        self.send_loop.cancel()
 
     def data_received(self, data):
         if self.last_packet + 0.05 < time.time() and not hasattr(self.transport, 'unittesting'):

@@ -3,7 +3,7 @@ import logging
 import signal
 import time
 
-import serial_asyncio
+import serialx
 
 from pyduofern.duofern_stick import duoInit1, duoInit2, duoInit3, duoACK, duoSetDongle
 
@@ -22,6 +22,7 @@ class Output(asyncio.Protocol):
         self.send_queue = asyncio.Queue()
         self._ready = asyncio.Event()
         self.transport = None
+        self._setup_task = None
         self.buffer = None
         self.last_packet = 0.0
         self.callback = None
@@ -30,10 +31,19 @@ class Output(asyncio.Protocol):
     def connection_made(self, transport):
         self.transport = transport
         logger.info('port opened {}')
-        transport.serial.rts = False
         self.buffer = bytearray(b'')
         self.last_packet = time.time()
-        self._ready.set()
+        self._setup_task = self.loop.create_task(self._initialize_transport(transport))
+
+    async def _initialize_transport(self, transport):
+        try:
+            await transport.set_modem_pins(rts=False)
+        except Exception:
+            logger.exception("Failed to configure serial RTS")
+            self.send_loop.cancel()
+            transport.close()
+        else:
+            self._ready.set()
 
     def data_received(self, data):
         if self.last_packet + 0.05 < time.time():
@@ -58,13 +68,11 @@ class Output(asyncio.Protocol):
     def parse(self, packet):
         logger.info(packet)
 
-    @asyncio.coroutine
-    def send_message(self, data):
+    async def send_message(self, data):
         """ Feed a message to the sender coroutine. """
         await self.send_queue.put(data)
 
-    @asyncio.coroutine
-    def _send_messages(self):
+    async def _send_messages(self):
         """ Send messages to the server as they become available. """
         await self._ready.wait()
         logger.debug("Starting async send loop!")
@@ -78,6 +86,10 @@ class Output(asyncio.Protocol):
             logger.debug("sending {}".format(data))
 
     def connection_lost(self, exc):
+        self._ready.clear()
+        if self._setup_task is not None:
+            self._setup_task.cancel()
+        self.send_loop.cancel()
         print('The server closed the connection')
         print('Stop the event loop')
 
@@ -85,7 +97,7 @@ class Output(asyncio.Protocol):
 
 
 loop = asyncio.get_event_loop()
-coro = serial_asyncio.create_serial_connection(loop, lambda: Output(loop), '/dev/ttyUSB0', baudrate=115200)
+coro = serialx.create_serial_connection(loop, lambda: Output(loop), '/dev/ttyUSB0', baudrate=115200)
 
 running = True
 
@@ -96,8 +108,7 @@ def one_time_callback(protocol, _message, name, future):
         future.set_result(_message)
         protocol.callback = None
 
-@asyncio.coroutine
-def send_and_await_reply(protocol, message, message_identifier):
+async def send_and_await_reply(protocol, message, message_identifier):
     future = asyncio.Future()
     protocol.callback = lambda message: one_time_callback(protocol, message, message_identifier, future)
     await protocol.send_message(message.encode("utf-8"))
@@ -108,8 +119,7 @@ def send_and_await_reply(protocol, message, message_identifier):
         logger.info("future was cancelled waiting for reply")
 
 
-@asyncio.coroutine
-def handshake(protocol):
+async def handshake(protocol):
     await asyncio.sleep(2)
     HANDSHAKE = [(duoInit1, "INIT1"),
                  (duoInit2, "INIT2"),

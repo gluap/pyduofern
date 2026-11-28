@@ -13,7 +13,7 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3.4",
 ]
-dependencies = ["pyserial", "pyserial-asyncio"]
+dependencies = ["pyserial", "serialx"]
 
 [project.urls]
 Homepage = "https://github.com/gluap/pyduofern"
