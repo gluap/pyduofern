@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.38.0](https://github.com/gluap/pyduofern/compare/v0.37.2...v0.38.0) (2026-11-28)
+
+
+### Features
+
+* use jetbrains air to bring the asynchronous implementation up-to-speed with the threaded one. ([5c2d748](https://github.com/gluap/pyduofern/commit/5c2d74893c11aa292e980e0367555620a002f66b))
+
 ## [0.37.2](https://github.com/gluap/pyduofern/compare/v0.37.1...v0.37.2) (2026-11-28)
 
 
